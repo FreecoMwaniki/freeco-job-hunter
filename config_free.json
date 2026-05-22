@@ -1,0 +1,10 @@
+{
+  "gmail_address":      "freecomwaniki@gmail.com",
+  "gmail_app_password": "YOUR_GMAIL_APP_PASSWORD_HERE",
+  "recipient_email":    "freecomwaniki@gmail.com",
+
+  "include_scraping": true,
+
+  "_comment_search": "You can add or remove keywords below",
+  "extra_notes": "This config needs NO API key. Completely free."
+}

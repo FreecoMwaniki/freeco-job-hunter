@@ -1,0 +1,9 @@
+# ── NEVER upload this — contains your Gmail App Password ──
+config.json
+
+# Auto-generated files
+seen_jobs.json
+*.pyc
+__pycache__/
+*.log
+.env

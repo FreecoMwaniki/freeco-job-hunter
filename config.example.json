@@ -1,0 +1,6 @@
+{
+  "gmail_address":      "your_gmail@gmail.com",
+  "gmail_app_password": "paste-your-16-char-app-password-here",
+  "recipient_email":    "your_gmail@gmail.com",
+  "include_scraping":   true
+}
