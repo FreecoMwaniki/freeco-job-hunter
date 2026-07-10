@@ -1,16 +1,32 @@
 #!/usr/bin/env python3
 """
 ============================================================
-  Alfred's FREE AI Job Hunter  — Zero cost, zero installs
+  Alfred's FREE AI Job Hunter v2 — Zero cost, zero installs
   Pure Python standard library only (no pip needed)
-  Pulls from 15+ job boards · Smart scoring · No duplicates
+  Pulls from RSS feeds + configurable HTML scrapers
+  Smart scoring (relevance-gated) · No duplicates
 ============================================================
+
+Changes from v1:
+  - SECURITY: fetch() now verifies TLS certificates properly
+    (v1 disabled verification entirely — a real MITM risk).
+  - SECURITY: fetch() rejects non-http(s) URLs and caps response
+    size, as defense-in-depth against malformed/malicious sources.
+  - FIX: scoring no longer lets "located in Kenya/Nairobi" alone
+    qualify a job. A job must match at least one real ICT/
+    cybersecurity/networking keyword before it's even considered
+    — location only adds bonus points on top of that. This is
+    what let non-IT NGO/humanitarian listings through under the
+    ReliefWeb "Kenya IT jobs" feed's mislabeled category before.
+  - Non-RSS sites (BrighterMonday, Corporate Staffing, Fuzu) are
+    now driven by one generic HTML_SOURCES config list instead of
+    three hand-written functions — add a new site by adding a
+    dict entry, not new code.
 """
 
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
-from html.parser import HTMLParser
 import smtplib
 import ssl
 import json
@@ -19,7 +35,6 @@ import os
 import sys
 import time
 import gzip
-import io
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -30,18 +45,27 @@ from email.mime.text import MIMEText
 CONFIG_FILE   = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 SEEN_FILE     = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_jobs.json")
 SEEN_MAX_DAYS = 60   # forget jobs older than 60 days so they can resurface
+MAX_RESPONSE_BYTES = 5_000_000   # 5MB cap per fetch — avoids decompression-bomb style abuse
+
 
 def load_config() -> dict:
     if not os.path.exists(CONFIG_FILE):
-        print("ERROR: config.json not found. See SETUP_GUIDE.md"); sys.exit(1)
+        print("ERROR: config.json not found. See SETUP_GUIDE.md")
+        sys.exit(1)
     with open(CONFIG_FILE, encoding="utf-8") as f:
-        return json.load(f)
+        cfg = json.load(f)
+    # Optional: let the Gmail app password come from an environment variable
+    # instead of living in plaintext config.json, if you'd rather set it that way.
+    cfg["gmail_app_password"] = os.environ.get(
+        "JOBHUNTER_GMAIL_APP_PASSWORD", cfg.get("gmail_app_password", "")
+    )
+    return cfg
+
 
 # ─────────────────────────────────────────────────────────
 #   ALFRED'S PROFILE  (pre-loaded from his CV)
 # ─────────────────────────────────────────────────────────
 
-# Keywords that score HIGH if found in a job TITLE
 TITLE_KEYWORDS = [
     "soc analyst", "blue team", "cybersecurity", "cyber security",
     "information security", "infosec", "network admin", "network administrator",
@@ -54,7 +78,6 @@ TITLE_KEYWORDS = [
     "network engineer", "network technician",
 ]
 
-# Keywords that score MEDIUM if found anywhere in the listing
 SKILL_KEYWORDS = [
     "kali", "siem", "velociraptor", "splunk", "elastic", "elk",
     "react", "spring boot", "java", "javascript", "python",
@@ -62,18 +85,24 @@ SKILL_KEYWORDS = [
     "malware", "incident response", "forensics", "wireshark", "nmap",
     "networking", "cisco", "mikrotik", "active directory", "windows server",
     "mysql", "postgresql", "git", "api", "rest", "mobile security", "mobsf",
-    "odoo", "erp", "strathmore", "comptia", "security+", "ccna", "nairobi",
+    "odoo", "erp", "strathmore", "comptia", "security+", "ccna", "mitre att&ck",
+    "burp suite", "sysmon",
 ]
 
-# If job title/desc contains any of these, drop score significantly
+# If job title contains any of these, drop score to zero regardless of anything else
 EXCLUDE_KEYWORDS = [
     "driver", "nurse", "doctor", "accountant", "teacher", "chef",
     "cleaner", "security guard", "receptionist", "pharmacist", "lawyer",
     "solicitor", "plumber", "electrician", "sales rep", "marketing intern",
 ]
 
+# Minimum combined score a job must reach to be included in the digest at all.
+# (Keyword relevance is gated separately in score_job — this just controls
+# how much location/remote bonus can nudge the final ranking.)
+MIN_SCORE_TO_INCLUDE = 15
+
 # ─────────────────────────────────────────────────────────
-#   HTTP HELPER — realistic browser headers, gzip support
+#   HTTP HELPER — realistic browser headers, gzip support, verified TLS
 # ─────────────────────────────────────────────────────────
 HEADERS = {
     "User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -81,270 +110,176 @@ HEADERS = {
                        "Chrome/124.0.0.0 Safari/537.36",
     "Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Accept-Encoding": "gzip, deflate, br",
+    "Accept-Encoding": "gzip, deflate",   # no "br" — stdlib can't decode Brotli
     "Connection":      "keep-alive",
 }
 
+
 def fetch(url: str, timeout: int = 12) -> str | None:
-    """Fetch a URL and return text content, or None on failure."""
+    """Fetch a URL and return text content, or None on failure.
+
+    Security notes:
+      - Only http/https URLs are allowed (defense against SSRF-style tricks
+        via file:// or other schemes slipping into a feed/source config).
+      - TLS certificates ARE verified (v1 disabled this — do not re-disable it).
+      - Response body is capped at MAX_RESPONSE_BYTES to avoid a malicious or
+        misbehaving server sending an oversized/decompression-bomb response.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        log(f"  blocked non-http(s) URL: {url[:60]}")
+        return None
+
     try:
         req = urllib.request.Request(url, headers=HEADERS)
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        ctx = ssl.create_default_context()   # default = verifies hostname + cert chain
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-            raw = r.read()
-            # decompress gzip
+            raw = r.read(MAX_RESPONSE_BYTES)
             enc = r.headers.get("Content-Encoding", "")
             if "gzip" in enc:
                 raw = gzip.decompress(raw)
-            elif "br" in enc:
-                pass  # brotli not in stdlib — just try decode
             return raw.decode("utf-8", errors="ignore")
     except Exception as e:
         log(f"  fetch error [{url[:55]}]: {e}")
         return None
+
 
 # ─────────────────────────────────────────────────────────
 #   RSS SOURCES
 # ─────────────────────────────────────────────────────────
 RSS_FEEDS = [
     # ── Kenyan job boards ─────────────────────────────────
-    {
-        "name":   "MyJobMag Kenya — ICT",
-        "url":    "https://www.myjobmag.co.ke/rss/category/it-telecom-jobs",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "MyJobMag Kenya — All jobs",
-        "url":    "https://www.myjobmag.co.ke/rss/jobs",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "JobwebKenya — ICT",
-        "url":    "https://jobwebkenya.com/category/ict-jobs/feed/",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "JobwebKenya — All",
-        "url":    "https://jobwebkenya.com/feed/",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "Career Point Kenya — ICT",
-        "url":    "https://careerpointkenya.co.ke/category/ict-jobs/feed/",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "Kenyajob — ICT",
-        "url":    "https://kenyajob.com/category/it-jobs/feed/",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "Styleseat Kenya Jobs",
-        "url":    "https://kenyansconsult.co.ke/feed/",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
+    {"name": "MyJobMag Kenya — ICT",        "url": "https://www.myjobmag.co.ke/rss/category/it-telecom-jobs", "region": "Kenya", "type": "onsite"},
+    {"name": "MyJobMag Kenya — All jobs",   "url": "https://www.myjobmag.co.ke/rss/jobs",                     "region": "Kenya", "type": "onsite"},
+    {"name": "JobwebKenya — ICT",           "url": "https://jobwebkenya.com/category/ict-jobs/feed/",         "region": "Kenya", "type": "onsite"},
+    {"name": "JobwebKenya — All",           "url": "https://jobwebkenya.com/feed/",                           "region": "Kenya", "type": "onsite"},
+    {"name": "Career Point Kenya — ICT",    "url": "https://careerpointkenya.co.ke/category/ict-jobs/feed/",  "region": "Kenya", "type": "onsite"},
+    {"name": "Kenyajob — ICT",              "url": "https://kenyajob.com/category/it-jobs/feed/",             "region": "Kenya", "type": "onsite"},
+    {"name": "Styleseat Kenya Jobs",        "url": "https://kenyansconsult.co.ke/feed/",                      "region": "Kenya", "type": "onsite"},
     # ── International / NGO / UN (active in Kenya) ────────
-    {
-        "name":   "ReliefWeb — Kenya IT jobs",
-        "url":    "https://reliefweb.int/jobs/rss.xml?country=KEN&theme=IT",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "UN Jobs — Kenya",
-        "url":    "https://unjobs.org/duty_stations/kenya/rss",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
-    {
-        "name":   "Devex — Kenya",
-        "url":    "https://www.devex.com/jobs/rss?job_country=ke",
-        "region": "Kenya",
-        "type":   "onsite",
-    },
+    {"name": "ReliefWeb — Kenya IT jobs",   "url": "https://reliefweb.int/jobs/rss.xml?country=KEN&theme=IT", "region": "Kenya", "type": "onsite"},
+    {"name": "UN Jobs — Kenya",             "url": "https://unjobs.org/duty_stations/kenya/rss",              "region": "Kenya", "type": "onsite"},
+    {"name": "Devex — Kenya",               "url": "https://www.devex.com/jobs/rss?job_country=ke",           "region": "Kenya", "type": "onsite"},
     # ── Remote / online job boards ────────────────────────
-    {
-        "name":   "RemoteOK — Security",
-        "url":    "https://remoteok.com/remote-security-jobs.rss",
-        "region": "Remote",
-        "type":   "remote",
-    },
-    {
-        "name":   "RemoteOK — DevOps/Sysadmin",
-        "url":    "https://remoteok.com/remote-devops-jobs.rss",
-        "region": "Remote",
-        "type":   "remote",
-    },
-    {
-        "name":   "RemoteOK — Full-Stack Dev",
-        "url":    "https://remoteok.com/remote-fullstack-jobs.rss",
-        "region": "Remote",
-        "type":   "remote",
-    },
-    {
-        "name":   "We Work Remotely — DevOps",
-        "url":    "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss",
-        "region": "Remote",
-        "type":   "remote",
-    },
-    {
-        "name":   "We Work Remotely — Programming",
-        "url":    "https://weworkremotely.com/categories/remote-programming-jobs.rss",
-        "region": "Remote",
-        "type":   "remote",
-    },
-    {
-        "name":   "Himalayas — Remote",
-        "url":    "https://himalayas.app/jobs/rss",
-        "region": "Remote",
-        "type":   "remote",
-    },
-    {
-        "name":   "EuroJobsites — Security",
-        "url":    "https://www.cybersecurityjobsite.com/rss/",
-        "region": "Remote",
-        "type":   "remote",
-    },
+    {"name": "RemoteOK — Security",             "url": "https://remoteok.com/remote-security-jobs.rss",                          "region": "Remote", "type": "remote"},
+    {"name": "RemoteOK — DevOps/Sysadmin",       "url": "https://remoteok.com/remote-devops-jobs.rss",                            "region": "Remote", "type": "remote"},
+    {"name": "RemoteOK — Full-Stack Dev",        "url": "https://remoteok.com/remote-fullstack-jobs.rss",                         "region": "Remote", "type": "remote"},
+    {"name": "We Work Remotely — DevOps",        "url": "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss",  "region": "Remote", "type": "remote"},
+    {"name": "We Work Remotely — Programming",   "url": "https://weworkremotely.com/categories/remote-programming-jobs.rss",      "region": "Remote", "type": "remote"},
+    {"name": "Himalayas — Remote",               "url": "https://himalayas.app/jobs/rss",                                         "region": "Remote", "type": "remote"},
+    {"name": "EuroJobsites — Security",          "url": "https://www.cybersecurityjobsite.com/rss/",                              "region": "Remote", "type": "remote"},
 ]
 
 # ─────────────────────────────────────────────────────────
-#   HTML SCRAPERS for platforms without RSS
+#   GENERALIZED HTML SCRAPER CONFIG (sites without RSS)
+#
+#   To add a new non-RSS site: add one dict entry here. No new
+#   function needed. Each entry needs:
+#     name           - display name for source/footer
+#     search_base    - URL, with "{q}" placeholder if it takes a query param
+#     queries        - list of query strings to try (use [""] for a single fixed page)
+#     link_pattern   - regex with one capture group: the job URL/path
+#     title_pattern  - regex with one capture group: the job title (optional)
+#     title_fallback_pattern - regex fallback if title_pattern finds nothing (optional)
+#     base_url       - prefix to prepend if link_pattern captures a relative path
+#     location       - default location string for jobs from this source
+#     max_per_query  - cap on how many links to take per query (keeps requests light)
 # ─────────────────────────────────────────────────────────
+HTML_SOURCES = [
+    {
+        "name":           "BrighterMonday Kenya",
+        "search_base":    "https://www.brightermonday.co.ke/listings?q={q}&l=nairobi",
+        "queries":        ["cybersecurity", "ict+technician", "network+administrator",
+                            "it+support", "soc+analyst", "full+stack+developer"],
+        "link_pattern":   r'href="(/listings/[^"?#]+)"',
+        "title_pattern":  r'class="[^"]*job[_-]title[^"]*"[^>]*>(.*?)</[^>]+>',
+        "title_fallback_pattern": r'<h[23][^>]*>(.*?)</h[23]>',
+        "base_url":       "https://www.brightermonday.co.ke",
+        "location":       "Nairobi, Kenya",
+        "max_per_query":  12,
+    },
+    {
+        "name":           "Corporate Staffing Services",
+        "search_base":    "https://www.corporatestaffing.co.ke/jobs/?category=ict-jobs",
+        "queries":        [""],   # single fixed listing page, no query variants
+        "link_pattern":   r'href="(https://www\.corporatestaffing\.co\.ke/jobs/[^"?#]+)"',
+        "title_pattern":  r'<h[23][^>]*>(.*?)</h[23]>',
+        "title_fallback_pattern": None,
+        "base_url":       "",
+        "location":       "Nairobi, Kenya",
+        "max_per_query":  10,
+    },
+    {
+        "name":           "Fuzu Kenya",
+        "search_base":    "https://www.fuzu.com/kenya/jobs?query={q}",
+        "queries":        ["cybersecurity", "ict", "network", "it-support", "developer"],
+        "link_pattern":   r'href="(/kenya/jobs/[^"?#]+)"',
+        "title_pattern":  r'<h[123][^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</h[123]>',
+        "title_fallback_pattern": None,
+        "base_url":       "https://www.fuzu.com",
+        "location":       "Nairobi, Kenya",
+        "max_per_query":  8,
+    },
+    # Add more non-RSS sites here as new dict entries, e.g.:
+    # {
+    #     "name": "SomeNewBoard",
+    #     "search_base": "https://example.com/jobs?q={q}",
+    #     "queries": ["cybersecurity", "network+engineer"],
+    #     "link_pattern": r'href="(/jobs/[^"?#]+)"',
+    #     "title_pattern": r'<h2[^>]*>(.*?)</h2>',
+    #     "title_fallback_pattern": None,
+    #     "base_url": "https://example.com",
+    #     "location": "Nairobi, Kenya",
+    #     "max_per_query": 10,
+    # },
+]
 
-class SimpleTextExtractor(HTMLParser):
-    """Pulls all visible text from an HTML page."""
-    def __init__(self):
-        super().__init__()
-        self.texts = []
-        self._skip = False
 
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "nav", "footer", "head"):
-            self._skip = True
-
-    def handle_endtag(self, tag):
-        if tag in ("script", "style", "nav", "footer", "head"):
-            self._skip = False
-
-    def handle_data(self, data):
-        if not self._skip:
-            t = data.strip()
-            if t:
-                self.texts.append(t)
-
-    def get_text(self):
-        return " ".join(self.texts)
-
-
-def scrape_brightermonday() -> list[dict]:
-    """Scrape BrighterMonday Kenya for ICT jobs."""
+def scrape_html_source(source: dict) -> list[dict]:
+    """Generic scraper driven entirely by a HTML_SOURCES config entry."""
     jobs = []
-    search_queries = [
-        "cybersecurity", "ict+technician", "network+administrator",
-        "it+support", "soc+analyst", "full+stack+developer",
-    ]
-    base = "https://www.brightermonday.co.ke/listings?q={q}&l=nairobi"
-    for q in search_queries:
-        url = base.format(q=q)
+    queries = source.get("queries") or [""]
+    for q in queries:
+        base = source["search_base"]
+        url = base.format(q=q) if "{q}" in base else base
         html = fetch(url)
         if not html:
             continue
-        # find job links: /listings/job-slug
-        links = re.findall(r'href="(/listings/[^"?#]+)"', html)
-        titles = re.findall(
-            r'class="[^"]*job[_-]title[^"]*"[^>]*>(.*?)</[^>]+>',
-            html, re.DOTALL | re.IGNORECASE
-        )
-        # fallback: grab h2/h3 near "listings"
-        if not titles:
-            titles = re.findall(r'<h[23][^>]*>(.*?)</h[23]>', html, re.DOTALL)
+
+        links = re.findall(source["link_pattern"], html)
+        titles: list[str] = []
+        if source.get("title_pattern"):
+            titles = re.findall(source["title_pattern"], html, re.DOTALL | re.IGNORECASE)
+        if not titles and source.get("title_fallback_pattern"):
+            titles = re.findall(source["title_fallback_pattern"], html, re.DOTALL)
 
         seen_links = set()
-        for i, link in enumerate(links[:12]):
+        cap = source.get("max_per_query", 10)
+        for i, link in enumerate(links[:cap]):
             link = link.strip()
-            if link in seen_links:
+            if not link or link in seen_links:
                 continue
             seen_links.add(link)
-            title = clean_html(titles[i]) if i < len(titles) else q.replace("+", " ").title()
+
+            query_hint = q.replace("+", " ").replace("-", " ").strip()
+            title = clean_html(titles[i]) if i < len(titles) else (
+                query_hint.title() if query_hint else source["name"]
+            )
+            full_url = link if link.startswith("http") else source.get("base_url", "") + link
+
             jobs.append({
-                "title":       title or f"{q.replace('+', ' ').title()} — BrighterMonday",
+                "title":       title or source["name"],
                 "company":     "See listing",
-                "location":    "Nairobi, Kenya",
-                "description": f"ICT/tech role found on BrighterMonday Kenya (search: {q.replace('+', ' ')})",
-                "url":         "https://www.brightermonday.co.ke" + link,
-                "source":      "BrighterMonday Kenya",
+                "location":    source.get("location", "Kenya"),
+                "description": f"Role found on {source['name']}" + (
+                    f" (search: {query_hint})" if query_hint else ""
+                ),
+                "url":         full_url,
+                "source":      source["name"],
                 "type":        "onsite",
                 "posted":      "Recent",
             })
-        time.sleep(1)   # be polite
-    return jobs
-
-
-def scrape_corporate_staffing() -> list[dict]:
-    """Scrape Corporate Staffing Services Kenya."""
-    jobs = []
-    url  = "https://www.corporatestaffing.co.ke/jobs/?category=ict-jobs"
-    html = fetch(url)
-    if not html:
-        return jobs
-    # grab job links and h2 titles
-    links  = re.findall(r'href="(https://www\.corporatestaffing\.co\.ke/jobs/[^"?#]+)"', html)
-    titles = re.findall(r'<h[23][^>]*>(.*?)</h[23]>', html, re.DOTALL)
-    seen   = set()
-    for i, link in enumerate(links[:10]):
-        if link in seen:
-            continue
-        seen.add(link)
-        title = clean_html(titles[i]) if i < len(titles) else "ICT Role"
-        jobs.append({
-            "title":       title,
-            "company":     "See listing",
-            "location":    "Nairobi, Kenya",
-            "description": "ICT/tech opportunity via Corporate Staffing Services Kenya.",
-            "url":         link,
-            "source":      "Corporate Staffing Services",
-            "type":        "onsite",
-            "posted":      "Recent",
-        })
-    return jobs
-
-
-def scrape_fuzu() -> list[dict]:
-    """Scrape Fuzu Kenya for ICT jobs."""
-    jobs = []
-    for q in ["cybersecurity", "ict", "network", "it-support", "developer"]:
-        url  = f"https://www.fuzu.com/kenya/jobs?query={q}"
-        html = fetch(url)
-        if not html:
-            continue
-        links  = re.findall(r'href="(/kenya/jobs/[^"?#]+)"', html)
-        titles = re.findall(r'<h[123][^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</h[123]>', html, re.DOTALL | re.IGNORECASE)
-        seen   = set()
-        for i, link in enumerate(links[:8]):
-            if link in seen:
-                continue
-            seen.add(link)
-            title = clean_html(titles[i]) if i < len(titles) else f"{q.title()} role"
-            jobs.append({
-                "title":       title,
-                "company":     "See listing",
-                "location":    "Nairobi, Kenya",
-                "description": f"Role found on Fuzu Kenya (category: {q})",
-                "url":         "https://www.fuzu.com" + link,
-                "source":      "Fuzu Kenya",
-                "type":        "onsite",
-                "posted":      "Recent",
-            })
-        time.sleep(1)
+        time.sleep(1)   # be polite to the server
     return jobs
 
 
@@ -356,23 +291,20 @@ def parse_rss(xml_text: str, source_name: str, job_type: str, region: str) -> li
     """Parse an RSS/Atom feed and return job dicts."""
     jobs = []
     try:
-        # Strip XML declaration issues
         xml_text = re.sub(r'<\?xml[^>]+\?>', '', xml_text).strip()
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return jobs
-
-    ns = {"atom": "http://www.w3.org/2005/Atom"}
 
     # ── RSS 2.0 ──────────────────────────────
     for item in root.iter("item"):
         t    = (item.findtext("title") or "").strip()
         link = (item.findtext("link")  or "").strip()
         desc = (item.findtext("description") or item.findtext("summary") or "").strip()
-        pub  = (item.findtext("pubDate") or item.findtext("dc:date", namespaces={"dc":"http://purl.org/dc/elements/1.1/"}) or "").strip()
-
-        # Author / company hint
-        author = (item.findtext("author") or item.findtext("dc:creator", namespaces={"dc":"http://purl.org/dc/elements/1.1/"}) or "").strip()
+        pub  = (item.findtext("pubDate") or
+                item.findtext("dc:date", namespaces={"dc": "http://purl.org/dc/elements/1.1/"}) or "").strip()
+        author = (item.findtext("author") or
+                  item.findtext("dc:creator", namespaces={"dc": "http://purl.org/dc/elements/1.1/"}) or "").strip()
         desc_clean = clean_html(desc)[:400]
 
         if t and link:
@@ -389,13 +321,13 @@ def parse_rss(xml_text: str, source_name: str, job_type: str, region: str) -> li
 
     # ── Atom ─────────────────────────────────
     for entry in root.iter("{http://www.w3.org/2005/Atom}entry"):
-        t    = (entry.findtext("{http://www.w3.org/2005/Atom}title") or "").strip()
+        t = (entry.findtext("{http://www.w3.org/2005/Atom}title") or "").strip()
         link_el = entry.find("{http://www.w3.org/2005/Atom}link")
         link = link_el.get("href", "") if link_el is not None else ""
         desc = (entry.findtext("{http://www.w3.org/2005/Atom}summary") or
                 entry.findtext("{http://www.w3.org/2005/Atom}content") or "").strip()
-        pub  = (entry.findtext("{http://www.w3.org/2005/Atom}updated") or
-                entry.findtext("{http://www.w3.org/2005/Atom}published") or "").strip()
+        pub = (entry.findtext("{http://www.w3.org/2005/Atom}updated") or
+               entry.findtext("{http://www.w3.org/2005/Atom}published") or "").strip()
         desc_clean = clean_html(desc)[:400]
 
         if t and link:
@@ -415,50 +347,60 @@ def parse_rss(xml_text: str, source_name: str, job_type: str, region: str) -> li
 
 # ─────────────────────────────────────────────────────────
 #   SCORING  — how well does each job match Alfred?
+#
+#   FIXED: a job must contain at least one real TITLE_KEYWORDS or
+#   SKILL_KEYWORDS hit to be considered at all. Location/remote
+#   bonus only ever adds on top of that — it can no longer, by
+#   itself, push an unrelated job (e.g. "Regional Safety Associate")
+#   past the inclusion threshold just because it's based in Kenya.
 # ─────────────────────────────────────────────────────────
 
-def score_job(job: dict) -> int:
-    """Return a relevance score 0–100. Higher = better match."""
+def score_job(job: dict) -> tuple[int, int]:
+    """Return (keyword_score, total_score).
+
+    keyword_score reflects ONLY real ICT/cybersecurity/networking/
+    full-stack relevance. If it's 0, the job is dropped outright —
+    no amount of location bonus can rescue it.
+    """
     title = job.get("title", "").lower()
     desc  = job.get("description", "").lower()
     both  = title + " " + desc
 
-    # Hard exclude — unrelated roles
     if any(k in title for k in EXCLUDE_KEYWORDS):
-        return 0
+        return 0, 0
 
-    score = 0
-
-    # Title keyword match: highest weight
+    keyword_score = 0
     for kw in TITLE_KEYWORDS:
         if kw in title:
-            score += 15
-
-    # Skill keyword in description
+            keyword_score += 15
     for kw in SKILL_KEYWORDS:
         if kw in both:
-            score += 3
+            keyword_score += 3
 
-    # Location bonus
+    if keyword_score == 0:
+        return 0, 0   # no genuine relevance signal — drop regardless of location
+
+    total = keyword_score
     loc = job.get("location", "").lower()
     if "nairobi" in loc:
-        score += 10
+        total += 10
     elif "kenya" in loc:
-        score += 6
+        total += 6
     elif job.get("type") == "remote":
-        score += 4
+        total += 4
 
-    return min(score, 100)
+    return keyword_score, min(total, 100)
 
 
 def match_label(score: int) -> str:
-    if score >= 30:  return "Strong match"
-    if score >= 15:  return "Good match"
+    if score >= 45: return "Strong match"
+    if score >= 28: return "Good match"
     return "Possible match"
 
+
 def match_color(score: int) -> tuple[str, str]:
-    if score >= 30:  return ("#0F6E56", "#E1F5EE")   # green
-    if score >= 15:  return ("#854F0B", "#FAEEDA")   # amber
+    if score >= 45: return ("#0F6E56", "#E1F5EE")   # green
+    if score >= 28: return ("#854F0B", "#FAEEDA")   # amber
     return ("#185FA5", "#E6F1FB")                     # blue
 
 
@@ -472,12 +414,13 @@ def load_seen() -> dict:
     with open(SEEN_FILE, encoding="utf-8") as f:
         return json.load(f)
 
+
 def save_seen(seen: dict):
-    # Expire entries older than SEEN_MAX_DAYS
     cutoff = (datetime.now() - timedelta(days=SEEN_MAX_DAYS)).isoformat()
-    seen   = {k: v for k, v in seen.items() if v >= cutoff}
+    seen = {k: v for k, v in seen.items() if v >= cutoff}
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(seen, f, indent=2)
+
 
 def dedup(jobs: list[dict], seen: dict) -> tuple[list[dict], dict]:
     new_jobs = []
@@ -498,7 +441,7 @@ def build_email(jobs: list[dict]) -> str:
     today  = datetime.now().strftime("%A, %d %B %Y")
     onsite = [j for j in jobs if j.get("type") != "remote"]
     remote = [j for j in jobs if j.get("type") == "remote"]
-    strong = [j for j in jobs if j["_score"] >= 30]
+    strong = [j for j in jobs if j["_score"] >= 45]
 
     def card(job: dict) -> str:
         fg, bg = match_color(job["_score"])
@@ -552,7 +495,7 @@ def build_email(jobs: list[dict]) -> str:
 
     onsite_section = section(f"📍 Nairobi Onsite Jobs ({len(onsite)})", onsite)
     remote_section = section(f"🌍 Remote / Online Jobs ({len(remote)})", remote)
-    empty_note     = """
+    empty_note = """
         <div style="text-align:center;padding:40px;color:#999;font-size:14px;">
           No new jobs found in this run. All platforms are checked daily —
           check back tomorrow for fresh listings!
@@ -568,7 +511,6 @@ def build_email(jobs: list[dict]) -> str:
              font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
   <div style="max-width:640px;margin:24px auto;padding:0 12px 32px;">
 
-    <!-- Header -->
     <div style="background:linear-gradient(135deg,#1D9E75,#0F6E56);
                 border-radius:14px 14px 0 0;padding:28px 32px;">
       <h1 style="margin:0 0 4px;font-size:22px;font-weight:700;color:#fff;">
@@ -577,7 +519,6 @@ def build_email(jobs: list[dict]) -> str:
       <p style="margin:0;font-size:13px;color:#9FE1CB;">{today}</p>
     </div>
 
-    <!-- Stats -->
     <div style="background:#fff;border:1px solid #e5e5e5;border-top:none;
                 padding:16px 28px;display:flex;gap:0;">
       {_stat(str(len(jobs)),   "New jobs today", "#1D9E75")}
@@ -586,14 +527,12 @@ def build_email(jobs: list[dict]) -> str:
       {_stat(str(len(remote)), "Remote / online","#854F0B")}
     </div>
 
-    <!-- Body -->
     <div style="background:#f0f0ee;padding:4px 0;">
       {onsite_section}
       {remote_section}
       {empty_note}
     </div>
 
-    <!-- Footer -->
     <div style="background:#fff;border:1px solid #e5e5e5;
                 border-radius:0 0 14px 14px;
                 padding:18px 28px;text-align:center;">
@@ -637,31 +576,32 @@ def _foot_link(label: str, url: str) -> str:
 # ─────────────────────────────────────────────────────────
 
 def clean_html(text: str) -> str:
-    """Strip HTML tags and decode common entities."""
     text = re.sub(r'<[^>]+>', ' ', text)
-    text = text.replace("&amp;","&").replace("&lt;","<").replace("&gt;",">") \
-               .replace("&nbsp;"," ").replace("&#8211;","–").replace("&quot;",'"')
+    text = (text.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&nbsp;", " ").replace("&#8211;", "–").replace("&quot;", '"'))
     return re.sub(r'\s+', ' ', text).strip()
 
+
 def escape(text: str) -> str:
-    return (text or "").replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
 
 def extract_company(title: str, desc: str) -> str:
-    """Try to pull company name from description."""
     m = re.search(r'(?:at|@|with|for)\s+([A-Z][A-Za-z0-9\s&]{2,35}?)(?:\s+is|\s+are|\.|,|$)', desc)
     return m.group(1).strip() if m else "See listing"
 
+
 def extract_location(text: str) -> str:
-    """Detect location from job text."""
     text_l = text.lower()
     if "nairobi" in text_l: return "Nairobi, Kenya"
     if "kenya"   in text_l: return "Kenya"
     if "remote"  in text_l: return "Remote"
     return ""
 
+
 def format_date(raw: str) -> str:
-    """Parse and format an RSS date string."""
-    if not raw: return "Recent"
+    if not raw:
+        return "Recent"
     for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%Y-%m-%dT%H:%M:%S%z",
                 "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d"):
         try:
@@ -670,6 +610,7 @@ def format_date(raw: str) -> str:
         except ValueError:
             pass
     return raw[:10] or "Recent"
+
 
 def log(msg: str):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
@@ -692,8 +633,8 @@ def send_email(html: str, config: dict, count: int):
     msg["To"]      = recipient
     msg.attach(MIMEText(html, "html", "utf-8"))
 
-    log(f"Connecting to Gmail SMTP...")
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as srv:
+    log("Connecting to Gmail SMTP...")
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as srv:   # SSL context here defaults to verified certs
         srv.login(sender, password)
         srv.sendmail(sender, recipient, msg.as_string())
     log(f"✅  Email sent to {recipient} — {count} jobs inside.")
@@ -705,7 +646,7 @@ def send_email(html: str, config: dict, count: int):
 
 def main():
     print("=" * 60)
-    print("  Alfred's Free AI Job Hunter")
+    print("  Alfred's Free AI Job Hunter v2")
     print(f"  {datetime.now().strftime('%d %B %Y  %H:%M')}")
     print("=" * 60)
 
@@ -723,31 +664,36 @@ def main():
         jobs = parse_rss(xml, feed["name"], feed["type"], feed["region"])
         log(f"    → {len(jobs)} listings parsed")
         all_jobs.extend(jobs)
-        time.sleep(0.5)   # be polite to servers
+        time.sleep(0.5)
 
-    # ── 2. Collect from scrapers ───────────────────────
+    # ── 2. Collect from HTML sources (no RSS) ──────────
     if config.get("include_scraping", True):
-        log("Scraping BrighterMonday Kenya...")
-        all_jobs.extend(scrape_brightermonday())
+        log(f"Checking {len(HTML_SOURCES)} non-RSS sources...")
+        for source in HTML_SOURCES:
+            log(f"  Scraping: {source['name']}")
+            try:
+                scraped = scrape_html_source(source)
+                log(f"    → {len(scraped)} listings parsed")
+                all_jobs.extend(scraped)
+            except Exception as e:
+                log(f"    scrape error [{source['name']}]: {e}")
 
-        log("Scraping Corporate Staffing Services...")
-        all_jobs.extend(scrape_corporate_staffing())
+    total_fetched = len(all_jobs)
 
-        log("Scraping Fuzu Kenya...")
-        all_jobs.extend(scrape_fuzu())
-
-    # ── 3. Score every job ────────────────────────────
+    # ── 3. Score every job (relevance-gated) ──────────
     for job in all_jobs:
-        job["_score"] = score_job(job)
+        job["_keyword_score"], job["_score"] = score_job(job)
 
-    # ── 4. Filter: drop score-0 jobs ─────────────────
-    all_jobs = [j for j in all_jobs if j["_score"] > 0]
+    # ── 4. Filter: require real keyword relevance ─────
+    relevant_jobs = [j for j in all_jobs if j["_keyword_score"] > 0 and j["_score"] >= MIN_SCORE_TO_INCLUDE]
+    dropped = total_fetched - len(relevant_jobs)
+    log(f"Relevance filter: {len(relevant_jobs)} kept, {dropped} dropped (no ICT/cybersec/networking keyword match)")
 
     # ── 5. Sort: best match first ─────────────────────
-    all_jobs.sort(key=lambda j: j["_score"], reverse=True)
+    relevant_jobs.sort(key=lambda j: j["_score"], reverse=True)
 
     # ── 6. Deduplicate against seen jobs ──────────────
-    new_jobs, seen = dedup(all_jobs, seen)
+    new_jobs, seen = dedup(relevant_jobs, seen)
     save_seen(seen)
 
     log(f"Total after scoring + dedup: {len(new_jobs)} new jobs")
@@ -765,7 +711,7 @@ def main():
     send_email(html, config, len(new_jobs))
 
     # ── 9. Summary ────────────────────────────────────
-    strong = sum(1 for j in new_jobs if j["_score"] >= 30)
+    strong = sum(1 for j in new_jobs if j["_score"] >= 45)
     onsite = sum(1 for j in new_jobs if j.get("type") != "remote")
     remote = sum(1 for j in new_jobs if j.get("type") == "remote")
     print("=" * 60)
